@@ -97,34 +97,54 @@ def run_worker():
         topic = input_data["topic"]
         mode = input_data.get("mode", "full")
         focus = input_data.get("focus", "auto")
+        conversation_context = input_data.get("history_context", "")
 
         focus_instruction = {
             "auto": (
-                "Use the available PDF search, CSV search, and "
-                "calculator tools whenever relevant."
+                "Choose the best approach for this question:\n"
+                "- If it asks about course notes, BCS502, or uploaded PDFs, use 'Search Research Documents'.\n"
+                "- If it asks about the local CSV dataset, use 'Search Research Dataset' or 'Retrieve Dataset Topic'.\n"
+                "- For math, formulas, percentages, or statistics, always use 'Evaluate Math Expression' or 'Research Calculator'.\n"
+                "- For factual, historical, scientific, or general knowledge outside local files, use 'Search Wikipedia'.\n"
+                "- For academic papers or recent ML/science research, use 'Search ArXiv Papers'.\n"
+                "- For coding, debugging, logic, or conceptual explanations you already know well, answer directly and clearly without unnecessary tool calls."
             ),
-            "pdf": (
-                "Prioritize searching the uploaded PDF documents using the "
-                "PDF search tool, and cite document filenames and page numbers."
+            "local": (
+                "Prioritize local sources ('List Knowledge Base Sources', 'Search Research Documents', "
+                "'Search Research Dataset', and 'Retrieve Dataset Topic'), and cite exact filenames and page numbers."
             ),
-            "csv": (
-                "Prioritize searching and retrieving records from the local "
-                "CSV dataset and use the calculator tool for any numeric aggregation."
+            "web": (
+                "Prioritize external encyclopedic and academic lookup ('Search Wikipedia' and 'Search ArXiv Papers') "
+                "and cite article titles/URLs in your answer."
             ),
-        }.get(focus, "Use the available tools whenever relevant.")
+            "math": (
+                "Break the quantitative problem into clear steps and verify every calculation with "
+                "'Evaluate Math Expression' or 'Research Calculator'."
+            ),
+        }.get(focus, "Use the most relevant tools or direct reasoning to answer accurately.")
+
+        context_block = (
+            f"\nRecent Conversation Context (use only if the current question is a follow-up):\n{conversation_context}\n"
+            if conversation_context
+            else ""
+        )
 
         emit("started", "Research workflow initialized.")
 
         research_task = Task(
             description=(
-                f"Research the following topic: {topic}\n\n"
-                f"{focus_instruction}\n"
-                "Include document filenames and page numbers for document-based findings.\n"
-                "Prepare a well-structured technical response with clear headings."
+                f"User Question: {topic}\n"
+                f"{context_block}\n"
+                f"Strategy:\n{focus_instruction}\n\n"
+                "Requirements:\n"
+                "- Answer the exact question directly, thoroughly, and clearly.\n"
+                "- Include code examples, formulas, or structured headings whenever helpful.\n"
+                "- Cite filenames/pages for PDF findings or titles/URLs for Wikipedia/ArXiv findings.\n"
+                "- Never invent citations, dataset rows, or computed numbers."
             ),
             expected_output=(
-                "A structured research response containing technical explanations, "
-                "key findings, applications, and source citations."
+                "A clear, comprehensive, accurate answer tailored to the user's question, "
+                "with verified calculations, examples, or citations where applicable."
             ),
             agent=researcher,
             callback=research_completed,
@@ -136,13 +156,15 @@ def run_worker():
         if mode == "full":
             review_task = Task(
                 description=(
-                    "Review the researcher's response carefully.\n\n"
-                    "Evaluate technical accuracy, clarity, completeness, and relevance.\n"
-                    "Identify unsupported claims and missing details.\n"
-                    "Provide an improved final response while preserving useful technical information."
+                    f"Original User Question: {topic}\n\n"
+                    "Review and refine the researcher's draft:\n"
+                    "1. Verify that the response directly answers the exact question upfront.\n"
+                    "2. Check technical accuracy, logic, code syntax, math, and citations.\n"
+                    "3. Remove any unsupported claims, fluff, or robotic meta-commentary.\n"
+                    "4. Output the polished final answer ready for the user."
                 ),
                 expected_output=(
-                    "A reviewed and improved research response followed by a brief review summary."
+                    "A crisp, verified, well-formatted final answer starting directly with the solution."
                 ),
                 agent=reviewer,
                 context=[research_task],
@@ -362,6 +384,7 @@ else:
             except OSError:
                 pass
 
+        active_sources = []
         for label, db_dir in [
             ("session7/vector_db", BASE_DIR / "vector_db"),
             ("session6/vector_db", BASE_DIR.parent / "session6" / "vector_db"),
@@ -375,11 +398,12 @@ else:
                     count = cur.fetchone()[0]
                     conn.close()
                     if count > 0:
-                        health["pdf_chunks"] = count
-                        health["db_source"] = label
-                        break
+                        health["pdf_chunks"] += count
+                        active_sources.append(label)
                 except sqlite3.Error:
                     pass
+        if active_sources:
+            health["db_source"] = ", ".join(active_sources)
 
         return health
 
@@ -449,7 +473,7 @@ else:
     # START / STOP / LOAD WORKFLOWS
     # --------------------------------------------------------
 
-    def start_research(topic: str, mode: str, focus: str):
+    def start_research(topic: str, mode: str, focus: str, use_memory: bool = True):
         st.session_state.logs = []
         st.session_state.tool_events = []
         st.session_state.research_output = ""
@@ -465,6 +489,14 @@ else:
         st.session_state.current_mode = mode
         st.session_state.selected_history_idx = None
         st.session_state.toasted_stages = set()
+
+        history_context = ""
+        if use_memory and st.session_state.history:
+            recent = st.session_state.history[-3:]
+            history_context = "\n\n".join(
+                f"Previous Q: {h['question']}\nPrevious A (summary): {h['answer'][:500]}"
+                for h in recent
+            )
 
         event_queue = queue.Queue()
         worker_path = Path(__file__).resolve()
@@ -482,7 +514,15 @@ else:
         )
 
         process.stdin.write(
-            json.dumps({"topic": topic, "mode": mode, "focus": focus}) + "\n"
+            json.dumps(
+                {
+                    "topic": topic,
+                    "mode": mode,
+                    "focus": focus,
+                    "history_context": history_context,
+                }
+            )
+            + "\n"
         )
         process.stdin.flush()
         process.stdin.close()
@@ -666,18 +706,66 @@ else:
         selected_mode = "full" if mode_label.startswith("Full") else "fast"
 
         focus_label = st.selectbox(
-            "Source Preference",
-            options=["Auto (All Tools)", "Prioritize Course PDFs", "Prioritize CSV Dataset"],
+            "Research Strategy",
+            options=[
+                "Smart Auto (All 8 Tools + Direct)",
+                "Local Knowledge Base (PDFs & CSV)",
+                "Academic & Web (ArXiv + Wikipedia)",
+                "Math & Quantitative",
+            ],
             index=0,
             disabled=st.session_state.running,
         )
         selected_focus = (
-            "pdf"
-            if "PDF" in focus_label
-            else "csv" if "CSV" in focus_label else "auto"
+            "local"
+            if "Local" in focus_label
+            else "web"
+            if "Academic" in focus_label
+            else "math"
+            if "Math" in focus_label
+            else "auto"
         )
 
+        use_memory = st.toggle(
+            "Conversation Memory (Follow-ups)",
+            value=True,
+            disabled=st.session_state.running,
+            help="Shares recent Q&A turns with the agent so you can ask follow-up questions.",
+        )
         show_raw_logs = st.toggle("Show full raw logs", value=True)
+
+        st.divider()
+        st.subheader("Add Knowledge (PDFs)")
+        uploaded_pdfs = st.file_uploader(
+            "Upload PDFs to ask questions about them",
+            type=["pdf"],
+            accept_multiple_files=True,
+            disabled=st.session_state.running,
+        )
+        if uploaded_pdfs and st.button(
+            "Index Uploaded PDFs",
+            icon="📥",
+            width="stretch",
+            disabled=st.session_state.running,
+        ):
+            if not st.session_state.system_health["ollama_online"]:
+                st.session_state.system_health = inspect_system_health()
+            if not st.session_state.system_health["ollama_online"]:
+                st.error("Start Ollama first (`nomic-embed-text` is needed to index PDFs).")
+            else:
+                from crew_tools import DOCUMENTS_DIR, index_uploaded_pdfs
+
+                DOCUMENTS_DIR.mkdir(parents=True, exist_ok=True)
+                saved_paths = []
+                for uploaded in uploaded_pdfs:
+                    dest = DOCUMENTS_DIR / uploaded.name
+                    dest.write_bytes(uploaded.getvalue())
+                    saved_paths.append(dest)
+                with st.spinner(f"Indexing {len(saved_paths)} PDF(s) into ChromaDB..."):
+                    n_files, n_pages, n_chunks = index_uploaded_pdfs(saved_paths)
+                st.session_state.system_health = inspect_system_health()
+                st.success(f"Indexed {n_files} file(s), {n_pages} pages, {n_chunks} chunks!")
+                st.rerun()
 
         st.divider()
         st.subheader("Session History")
@@ -739,7 +827,8 @@ else:
                 <span class="pill-badge">🤖 {workflow_label}</span>
                 <span class="pill-badge">📚 {health['pdf_chunks']} PDF Chunks</span>
                 <span class="pill-badge">📊 {health['csv_count']} Dataset Rows</span>
-                <span class="pill-badge">🧮 Calculator Tool</span>
+                <span class="pill-badge">🌐 Wiki &amp; ArXiv</span>
+                <span class="pill-badge">🧮 Safe Math AST</span>
             </div>
         </div>
         """,
@@ -750,20 +839,24 @@ else:
     # QUERY COMPOSER & QUICK-START PROMPTS
     # --------------------------------------------------------
 
-    st.subheader("Research Query")
+    st.subheader("Ask Anything")
 
     examples = [
         (
-            "📡 Data Comm Basics",
+            "📡 Course PDFs",
             "Explain the five components of a data communication system and the three modes of data flow with examples from the BCS502 PDFs.",
         ),
         (
-            "📊 AI Dataset & Stats",
+            "📊 Dataset + Math",
             "Search the research dataset for Artificial Intelligence topics and calculate the average publication year.",
         ),
         (
-            "🌐 Distance Vector Routing",
-            "How does the Distance Vector routing algorithm work according to the BCS502 course PDFs? Cite source filenames and page numbers.",
+            "🌐 Science & ArXiv",
+            "Explain how Transformer self-attention works using Wikipedia and list recent ArXiv papers on Retrieval-Augmented Generation.",
+        ),
+        (
+            "💻 Coding & Algorithms",
+            "Write a clean Python implementation of Dijkstra's shortest path algorithm and explain its time complexity.",
         ),
     ]
 
@@ -812,7 +905,7 @@ else:
                     "Cannot reach Ollama at `http://localhost:11434`. Please start Ollama first, then click **Run Research**."
                 )
             else:
-                start_research(topic.strip(), selected_mode, selected_focus)
+                start_research(topic.strip(), selected_mode, selected_focus, use_memory)
                 st.rerun()
         else:
             st.warning("Please enter a research topic or pick an example prompt above.")
